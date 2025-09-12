@@ -88,6 +88,9 @@ main (void)
   /* Initialize ourselves as a thread so we can use locks,
      then enable console locking. */
   thread_init ();
+  thread_current()->priority = PRI_DEFAULT;
+  thread_current()->base_priority = PRI_DEFAULT;
+
   console_init ();  
 
   /* Greet user. */

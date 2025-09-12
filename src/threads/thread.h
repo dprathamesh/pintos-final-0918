@@ -1,10 +1,10 @@
 #ifndef THREADS_THREAD_H
 #define THREADS_THREAD_H
-
+#define DONATION_MAX_DEPTH 8
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
-
+#include "threads/synch.h"
 /* States in a thread's life cycle. */
 enum thread_status
   {
@@ -14,10 +14,12 @@ enum thread_status
     THREAD_DYING        /* About to be destroyed. */
   };
 
+
 bool thread_compare_wakeup_time(const struct list_elem *a,
                                 const struct list_elem *b,
                                 void *aux);
-
+void donate_priority (struct thread *donor, struct thread *holder);
+void refresh_priority (struct thread *t);
 /* Thread identifier type.
    You can redefine this to whatever type you like. */
 typedef int tid_t;
@@ -96,14 +98,17 @@ struct thread
     int64_t wakeup_time;
     /* Shared between thread.c and synch.c. */
     struct list_elem elem;              /* List element. */
-
+    int init_priority;
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
 #endif
+    struct list locks;
     int base_priority;
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */
+    struct lock *waiting_lock;   /* The lock this thread is waiting on, if any */
+   struct list donors; 
   };
 
 /* If false (default), use round-robin scheduler.

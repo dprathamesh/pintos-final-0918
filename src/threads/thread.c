@@ -19,7 +19,7 @@
    Used to detect stack overflow.  See the big comment at the top
    of thread.h for details. */
 #define THREAD_MAGIC 0xcd6abf4b
-
+#define THREAD_STACK 1024 * 4
 /* List of processes in THREAD_READY state, that is, processes
    that are ready to run but not actually running. */
 static struct list ready_list;
@@ -97,6 +97,65 @@ static tid_t allocate_tid (void);
    It is not safe to call thread_current() until this function
    finishes. */
 void
+donate_priority (struct thread *donor, struct thread *holder)
+{
+  int depth = 0;
+  int donor_prio;
+
+  if (donor == NULL || holder == NULL)
+    return;
+
+  donor_prio = donor->priority;
+
+  /* Propagate donation up to DONATION_MAX_DEPTH levels. */
+  while (holder != NULL && donor_prio > holder->priority && depth < DONATION_MAX_DEPTH)
+    {
+      holder->priority = donor_prio;
+
+      /* If the holder is waiting on another lock, propagate to that lock's holder. */
+      if (holder->waiting_lock != NULL && holder->waiting_lock->holder != NULL)
+        holder = holder->waiting_lock->holder;
+      else
+        break;
+
+      depth++;
+    }
+}
+
+/* Recompute thread t's effective priority after a lock release.
+   Start from its init_priority and consider any waiters on held locks. */
+void
+refresh_priority (struct thread *t)
+{
+  struct list_elem *e;
+  int max_prio;
+
+  if (t == NULL)
+    return;
+
+  /* Start with original priority. */
+  max_prio = t->base_priority;
+
+  /* For each lock held by t, check that lock's semaphore waiters for highest priority. */
+  for (e = list_begin (&t->locks); e != list_end (&t->locks); e = list_next (e))
+    {
+      struct lock *l = list_entry (e, struct lock, elem);
+      struct list_elem *w;
+
+      /* For each waiter on the lock's semaphore, check its priority */
+      for (w = list_begin (&l->semaphore.waiters); w != list_end (&l->semaphore.waiters); w = list_next (w))
+        {
+          struct thread *wt = list_entry (w, struct thread, elem);
+          if (wt->priority > max_prio)
+            max_prio = wt->priority;
+        }
+    }
+
+  /* Update t's priority to the highest found. */
+  t->priority = max_prio;
+}
+
+void
 thread_init (void) 
 {
   ASSERT (intr_get_level () == INTR_OFF);
@@ -104,9 +163,9 @@ thread_init (void)
   lock_init (&tid_lock);
   list_init (&ready_list);
   list_init (&all_list);
-
   /* Set up a thread structure for the running thread. */
   initial_thread = running_thread ();
+  
   init_thread (initial_thread, "main", PRI_DEFAULT);
   initial_thread->status = THREAD_RUNNING;
   initial_thread->tid = allocate_tid ();
@@ -325,7 +384,6 @@ void thread_yield(void) {
   schedule();
   intr_set_level(old_level);
 }
-
 /* Invoke function 'func' on all threads, passing along 'aux'.
    This function must be called with interrupts off. */
 void
@@ -350,7 +408,7 @@ void thread_set_priority(int new_priority) {
   enum intr_level old_level = intr_disable();
   
   cur->base_priority = new_priority;
-  cur->priority = new_priority;  // For now, without donation
+refresh_priority(cur);
 
   // Check if there is a higher priority thread in the ready list
   if (!list_empty(&ready_list)) {
@@ -486,12 +544,18 @@ init_thread (struct thread *t, const char *name, int priority)
   t->status = THREAD_BLOCKED;
   strlcpy (t->name, name, sizeof t->name);
   t->stack = (uint8_t *) t + PGSIZE;
+  t->base_priority = priority;
   t->priority = priority;
+  list_init(&t->locks);
+  list_init(&t->donors);
+  list_init(&t->donors);
+  t->waiting_lock = NULL;
   t->magic = THREAD_MAGIC;
   t->wakeup_time = 0;
   old_level = intr_disable ();
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);
+  list_init (&t->locks);
 }
 
 /* Allocates a SIZE-byte frame at the top of thread T's stack and

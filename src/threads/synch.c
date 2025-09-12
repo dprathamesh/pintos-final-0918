@@ -31,6 +31,40 @@
 #include <string.h>
 #include "threads/interrupt.h"
 #include "threads/thread.h"
+#define DBG(...) printf(__VA_ARGS__)
+static
+bool thread_compare_priority(const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+  struct thread *ta = list_entry(a, struct thread, elem);
+  struct thread *tb = list_entry(b, struct thread, elem);
+  return ta->priority > tb->priority;
+}
+
+bool thread_priority_higher(const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+    return list_entry(a, struct thread, elem)->priority > list_entry(b, struct thread, elem)->priority;
+}
+
+static bool
+elem_is_on_list (struct list *lst, struct list_elem *e)
+{
+  struct list_elem *it;
+  for (it = list_begin (lst); it != list_end (lst); it = list_next (it))
+    if (it == e)
+      return true;
+  return false;
+}
+
+/* Helper to print the locks list of a thread (addresses). */
+static void
+dump_thread_locks (struct thread *t, const char *when)
+{
+  struct list_elem *it;
+  printf ("DUMP_LOCKS %s: thread=%s (%p) locks_head=%p\n", when, t->name, t, &t->locks);
+  for (it = list_begin (&t->locks); it != list_end (&t->locks); it = list_next (it))
+    {
+      struct lock *l = list_entry (it, struct lock, elem);
+      printf ("  -> lock=%p lock->holder=%p (elem=%p)\n", l, l->holder, it);
+    }
+}
 
 /* Initializes semaphore SEMA to VALUE.  A semaphore is a
    nonnegative integer along with two atomic operators for
@@ -57,22 +91,17 @@ sema_init (struct semaphore *sema, unsigned value)
    interrupt handler.  This function may be called with
    interrupts disabled, but if it sleeps then the next scheduled
    thread will probably turn interrupts back on. */
-void
-sema_down (struct semaphore *sema) 
-{
-  enum intr_level old_level;
 
-  ASSERT (sema != NULL);
-  ASSERT (!intr_context ());
-
-  old_level = intr_disable ();
-  while (sema->value == 0) 
-    {
-      list_push_back (&sema->waiters, &thread_current ()->elem);
-      thread_block ();
+void sema_down(struct semaphore *sema) {
+    enum intr_level old_level = intr_disable();
+    
+    while (sema->value == 0) {
+        list_insert_ordered(&sema->waiters, &thread_current()->elem, thread_compare_priority, NULL);
+        thread_block();
     }
-  sema->value--;
-  intr_set_level (old_level);
+    sema->value--;
+    
+    intr_set_level(old_level);
 }
 
 /* Down or "P" operation on a semaphore, but only if the
@@ -105,19 +134,16 @@ sema_try_down (struct semaphore *sema)
    and wakes up one thread of those waiting for SEMA, if any.
 
    This function may be called from an interrupt handler. */
-void
-sema_up (struct semaphore *sema) 
-{
-  enum intr_level old_level;
 
-  ASSERT (sema != NULL);
-
-  old_level = intr_disable ();
-  if (!list_empty (&sema->waiters)) 
-    thread_unblock (list_entry (list_pop_front (&sema->waiters),
-                                struct thread, elem));
-  sema->value++;
-  intr_set_level (old_level);
+void sema_up(struct semaphore *sema) {
+    enum intr_level old_level = intr_disable();
+    
+    if (!list_empty(&sema->waiters)) {
+        thread_unblock(list_entry(list_pop_front(&sema->waiters), struct thread, elem));
+    }
+    sema->value++;
+    
+    intr_set_level(old_level);
 }
 
 static void sema_test_helper (void *sema_);
@@ -189,16 +215,29 @@ lock_init (struct lock *lock)
    interrupt handler.  This function may be called with
    interrupts disabled, but interrupts will be turned back on if
    we need to sleep. */
-void
-lock_acquire (struct lock *lock)
-{
-  ASSERT (lock != NULL);
-  ASSERT (!intr_context ());
-  ASSERT (!lock_held_by_current_thread (lock));
+void lock_acquire(struct lock *lock) {
+  ASSERT(lock != NULL);
+  ASSERT(!intr_context());
+  ASSERT(!lock_held_by_current_thread(lock));
 
-  sema_down (&lock->semaphore);
-  lock->holder = thread_current ();
+  struct thread *current = thread_current();
+  enum intr_level old_level = intr_disable();
+  
+  if (lock->holder != NULL) {
+    current->waiting_lock = lock;
+    donate_priority(current, lock->holder);
+  }
+  
+  sema_down(&lock->semaphore);
+  
+  current->waiting_lock = NULL;
+  lock->holder = current;
+  list_push_back(&current->locks, &lock->elem);
+  
+  intr_set_level(old_level);
 }
+
+
 
 /* Tries to acquires LOCK and returns true if successful or false
    on failure.  The lock must not already be held by the current
@@ -225,14 +264,22 @@ lock_try_acquire (struct lock *lock)
    An interrupt handler cannot acquire a lock, so it does not
    make sense to try to release a lock within an interrupt
    handler. */
-void
-lock_release (struct lock *lock) 
-{
-  ASSERT (lock != NULL);
-  ASSERT (lock_held_by_current_thread (lock));
 
+void lock_release(struct lock *lock) {
+  ASSERT(lock != NULL);
+  ASSERT(lock_held_by_current_thread(lock));
+
+  enum intr_level old_level = intr_disable();
+  
+  list_remove(&lock->elem);
   lock->holder = NULL;
-  sema_up (&lock->semaphore);
+  refresh_priority(thread_current());
+  
+  sema_up(&lock->semaphore);
+  if (!intr_context()) {
+    thread_yield();
+  }
+  intr_set_level(old_level);
 }
 
 /* Returns true if the current thread holds LOCK, false
