@@ -20,6 +20,23 @@
    of thread.h for details. */
 #define THREAD_MAGIC 0xcd6abf4b
 #define THREAD_STACK 1024 * 4
+
+#define FP_SHIFT 14                     /* Number of fractional bits */
+#define FP_SCALE (1 << FP_SHIFT)        /* Scale factor */
+#define INT_TO_FP(n) ((n) * FP_SCALE)
+#define FP_TO_INT_ROUND(x) (((x) >= 0) ? (((x) + FP_SCALE / 2) / FP_SCALE) \
+                                       : (((x) - FP_SCALE / 2) / FP_SCALE))
+#define FP_TO_INT(x) ((x) / FP_SCALE)
+#define FP_ADD(x, y) ((x) + (y))
+#define FP_SUB(x, y) ((x) - (y))
+#define FP_ADD_INT(x, n) ((x) + (n) * FP_SCALE)
+#define FP_SUB_INT(x, n) ((x) - (n) * FP_SCALE)
+#define FP_MULT(x, y) (((int64_t)(x)) * (y) / FP_SCALE)
+#define FP_MULT_INT(x, n) ((x) * (n))
+#define FP_DIV(x, y) (((int64_t)(x)) * FP_SCALE / (y))
+#define FP_DIV_INT(x, n) ((x) / (n))
+
+
 /* List of processes in THREAD_READY state, that is, processes
    that are ready to run but not actually running. */
 static struct list ready_list;
@@ -83,6 +100,11 @@ static void schedule (void);
 void thread_schedule_tail (struct thread *prev);
 static tid_t allocate_tid (void);
 
+static int load_avg;
+static void mlfqs_calculate_priority (struct thread *t, void *aux);
+static void mlfqs_update_load_avg (void);
+static void mlfqs_update_recent_cpu (struct thread *t, void *aux);
+static void mlfqs_update_recent_cpu_all (void);
 /* Initializes the threading system by transforming the code
    that's currently running into a thread.  This can't work in
    general and it is possible in this case only because loader.S
@@ -169,6 +191,8 @@ thread_init (void)
   init_thread (initial_thread, "main", PRI_DEFAULT);
   initial_thread->status = THREAD_RUNNING;
   initial_thread->tid = allocate_tid ();
+  load_avg = INT_TO_FP(0);
+
 }
 
 /* Starts preemptive thread scheduling by enabling interrupts.
@@ -188,6 +212,61 @@ thread_start (void)
   sema_down (&idle_started);
 }
 
+/* Calculates priority for a thread using MLFQS formula:
+   priority = PRI_MAX - (recent_cpu / 4) - (nice * 2) */
+static void
+mlfqs_calculate_priority (struct thread *t, void *aux UNUSED)
+{
+  if (t == idle_thread)
+    return;
+
+  /* Use integer arithmetic instead of fixed-point for priority calculation */
+  int recent_cpu_int = FP_TO_INT(t->recent_cpu);
+  int priority = PRI_MAX - (recent_cpu_int / 4) - (t->nice * 2);
+
+  if (priority > PRI_MAX)
+    priority = PRI_MAX;
+  else if (priority < PRI_MIN)
+    priority = PRI_MIN;
+
+  t->priority = priority;
+}
+
+/* Updates system load average:
+   load_avg = (59/60) * load_avg + (1/60) * ready_threads */
+static void
+mlfqs_update_load_avg (void)
+{
+  int ready_threads = list_size (&ready_list);
+  if (thread_current () != idle_thread)
+    ready_threads++;
+  load_avg = FP_ADD(
+    FP_MULT(load_avg, FP_DIV_INT(INT_TO_FP(59), 60)),
+    FP_MULT(INT_TO_FP(ready_threads), FP_DIV_INT(INT_TO_FP(1), 60))
+  );
+}
+
+/* Updates recent_cpu for a thread:
+   recent_cpu = (2 * load_avg) / (2 * load_avg + 1) * recent_cpu + nice */
+static void
+mlfqs_update_recent_cpu (struct thread *t, void *aux UNUSED)
+{
+  if (t == idle_thread)
+    return;
+
+  int coefficient = FP_DIV (FP_MULT_INT (load_avg, 2),
+                           FP_ADD_INT (FP_MULT_INT (load_avg, 2), 1));
+  t->recent_cpu = FP_ADD_INT (FP_MULT (coefficient, t->recent_cpu), t->nice);
+}
+
+/* Updates recent_cpu for all threads */
+static void
+mlfqs_update_recent_cpu_all (void)
+{
+  thread_foreach (mlfqs_update_recent_cpu, NULL);
+}
+
+
 /* Called by the timer interrupt handler at each timer tick.
    Thus, this function runs in an external interrupt context. */
 void
@@ -204,6 +283,26 @@ thread_tick (void)
 #endif
   else
     kernel_ticks++;
+   
+  /* MLFQS: Update recent_cpu for running thread */
+  if (thread_mlfqs && t != idle_thread)
+    {
+      t->recent_cpu = FP_ADD_INT (t->recent_cpu, 1);
+    }
+
+  /* MLFQS: Update priorities every 4 ticks */
+  if (thread_mlfqs && timer_ticks () % 4 == 0)
+    {
+      mlfqs_calculate_priority (t, NULL);
+    }
+
+  /* MLFQS: Update load_avg and recent_cpu every second */
+if (thread_mlfqs && timer_ticks () % TIMER_FREQ == 0)
+{
+    mlfqs_update_load_avg ();
+    mlfqs_update_recent_cpu_all ();
+    thread_foreach (mlfqs_calculate_priority, NULL);
+}   
 
   /* Enforce preemption. */
   if (++thread_ticks >= TIME_SLICE)
@@ -432,7 +531,14 @@ thread_get_priority (void)
 void
 thread_set_nice (int nice UNUSED) 
 {
-  /* Not yet implemented. */
+  struct thread *cur = thread_current ();
+  cur->nice = nice;
+  
+  if (thread_mlfqs)
+    {
+      mlfqs_calculate_priority (cur, NULL);
+      thread_yield ();
+    }
 }
 
 /* Returns the current thread's nice value. */
@@ -440,23 +546,21 @@ int
 thread_get_nice (void) 
 {
   /* Not yet implemented. */
-  return 0;
+  return thread_current ()->nice;
 }
 
 /* Returns 100 times the system load average. */
 int
 thread_get_load_avg (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return FP_TO_INT_ROUND (FP_MULT_INT (load_avg, 100));
 }
 
 /* Returns 100 times the current thread's recent_cpu value. */
 int
 thread_get_recent_cpu (void) 
 {
-  /* Not yet implemented. */
-  return 0;
+  return FP_TO_INT_ROUND (FP_MULT_INT (thread_current ()->recent_cpu, 100));
 }
 
 /* Idle thread.  Executes when no other thread is ready to run.
@@ -548,7 +652,27 @@ init_thread (struct thread *t, const char *name, int priority)
   t->priority = priority;
   list_init(&t->locks);
   list_init(&t->donors);
-  list_init(&t->donors);
+  
+  if (thread_mlfqs) 
+    {
+      if (t == initial_thread) 
+        {
+          t->nice = 0;
+          t->recent_cpu = 0;
+        }
+      else 
+        {
+          struct thread *cur = thread_current ();
+          t->nice = cur->nice;
+          t->recent_cpu = cur->recent_cpu;
+        }
+    }
+  else 
+    {
+      t->nice = 0;
+      t->recent_cpu = 0;
+    }
+
   t->waiting_lock = NULL;
   t->magic = THREAD_MAGIC;
   t->wakeup_time = 0;

@@ -5,6 +5,7 @@
 #include <list.h>
 #include <stdint.h>
 #include "threads/synch.h"
+#include "devices/timer.h"
 /* States in a thread's life cycle. */
 enum thread_status
   {
@@ -108,7 +109,9 @@ struct thread
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */
     struct lock *waiting_lock;   /* The lock this thread is waiting on, if any */
-   struct list donors; 
+    struct list donors; 
+    int nice;
+    int recent_cpu;
   };
 
 /* If false (default), use round-robin scheduler.
